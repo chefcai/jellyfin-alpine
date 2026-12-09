@@ -20,9 +20,15 @@
 #     into a new layer (~57 MB duplicate).
 FROM alpine:3.24
 
-# Single RUN so user creation, install and cleanup share one layer.
+# `apk upgrade` is deliberate: the alpine:3.24 base can lag the repo, and
+# `apk add` alone only pulls newer libcrypto3/libssl3/etc. when a package
+# demands it. Without the upgrade, a rebuild could ship stale OpenSSL even
+# though a fixed one is already published.
+#
+# Single RUN so user creation, upgrade, install and cleanup share one layer.
 RUN addgroup -g 13000 jellyfin \
  && adduser -D -u 13001 -G jellyfin jellyfin \
+ && apk upgrade --no-cache \
  && apk add --no-cache \
         jellyfin \
         jellyfin-web \
