@@ -17,14 +17,36 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
+# Never run two builds of the same ref at once (a manual dispatch landing on
+# top of the nightly would race on the :latest push).
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
+      # actions:write lets the keepalive step below re-enable this workflow.
+      actions: write
 
     steps:
+      # GitHub silently disables scheduled workflows after 60 days without
+      # repository activity ("disabled_inactivity"). That happened here on
+      # 2026-11-22 and the nightly/weekly rebuilds stopped. Re-enabling the
+      # workflow on every scheduled run counts as activity and resets the
+      # timer. Runs first so a later failure can't skip it.
+      - name: Keepalive (reset GitHub's 60-day inactivity timer)
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/build.yml/enable" \
+            || echo "::warning::keepalive call failed -- check Actions > workflow state"
+
       - name: Checkout repository
         uses: actions/checkout@v5
 
@@ -106,7 +128,12 @@ jobs:
             type=raw,value=${{ steps.jellyfin_version.outputs.version }},enable={{is_default_branch}}
             type=ref,event=branch,prefix=branch-,enable=${{ github.ref_name != 'main' }}
 
-      - name: Build image (local, for smoke test)
+      # Everything is built on GitHub's runner and pushed to GHCR; the
+      # deployment host only ever pulls. Layer caching is deliberately OFF:
+      # a cached `apk add`/`apk upgrade` layer would be reused unchanged and
+      # defeat the weekly base refresh (stale OpenSSL etc.). Builds take
+      # a couple of minutes, so reproducibility beats speed here.
+      - name: Build image (local to the runner, for testing)
         if: github.event_name != 'schedule' || steps.check.outputs.needs_build == 'true'
         uses: docker/build-push-action@v7
         with:
@@ -114,13 +141,17 @@ jobs:
           file: ./Dockerfile
           push: false
           load: true
+          pull: true
+          no-cache: true
+          # Plain single-platform image. Provenance/SBOM attestations add
+          # untagged sibling versions to GHCR for every build.
+          provenance: false
+          sbom: false
           # Fixed local-only tag, independent of steps.meta -- meta.outputs.tags
           # can be empty on a pull_request event (no branch/tag ref to match),
           # and an empty tag broke `docker run` in the smoke test below.
           tags: jellyfin-alpine:ci-smoketest
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Smoke test image
         if: github.event_name != 'schedule' || steps.check.outputs.needs_build == 'true'
@@ -140,6 +171,59 @@ jobs:
           echo "$FFMPEG_OUT"
           echo "$FFMPEG_OUT" | grep -qi 'ffmpeg version' || { echo "::error::jellyfin-ffmpeg -version did not report a version"; exit 1; }
 
+      - name: Package report and freshness check
+        if: github.event_name != 'schedule' || steps.check.outputs.needs_build == 'true'
+        run: |
+          IMAGE="jellyfin-alpine:ci-smoketest"
+          PKGS="$(docker run --rm --entrypoint sh "$IMAGE" -c 'apk info -v | grep -E "^(libcrypto3|libssl3|jellyfin|jellyfin-web|jellyfin-ffmpeg|aspnetcore9-runtime)-[0-9]" | sort')"
+          PENDING="$(docker run --rm --entrypoint sh "$IMAGE" -c 'apk update -q && apk upgrade --simulate' | grep -i 'Upgrading' || true)"
+          {
+            echo "### Packages in image"
+            echo '```'
+            echo "$PKGS"
+            echo '```'
+            if [ -n "$PENDING" ]; then
+              echo "### Upgrades still pending in the built image (Alpine published something mid-build)"
+              echo '```'
+              echo "$PENDING"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$PKGS"
+          if [ -n "$PENDING" ]; then
+            echo "::warning::Image already has pending apk upgrades; the next scheduled run will pick them up."
+            echo "$PENDING"
+          fi
+
+      # Starts the real server and requires it to stay up. A crash loop that
+      # only appears a few seconds after startup (the 2026-12 libcrypto
+      # segfault died ~13 s in) is caught here, on the runner, instead of on
+      # the deployment host. The probe reads the response body -- an
+      # HTTP-200-only check can pass against a hung server.
+      - name: Startup soak test
+        if: github.event_name != 'schedule' || steps.check.outputs.needs_build == 'true'
+        run: |
+          IMAGE="jellyfin-alpine:ci-smoketest"
+          running() { [ "$(docker inspect -f '{{.State.Running}}' jf-smoke 2>/dev/null)" = "true" ]; }
+          probe()   { docker exec jf-smoke wget -qO- -T 5 http://127.0.0.1:8096/health 2>/dev/null || true; }
+          fail()    { echo "::error::$1"; docker inspect -f 'exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' jf-smoke || true; docker logs --tail 80 jf-smoke || true; docker rm -f jf-smoke >/dev/null 2>&1 || true; exit 1; }
+
+          docker run -d --name jf-smoke "$IMAGE" >/dev/null
+          healthy=0
+          for i in $(seq 1 60); do
+            running || fail "container exited during startup"
+            if [ "$(probe)" = "Healthy" ]; then healthy=1; break; fi
+            sleep 3
+          done
+          [ "$healthy" = 1 ] || fail "server never reported Healthy within 180 s"
+
+          # Soak: stay up well past the window where the crash occurred.
+          sleep 45
+          running || fail "server died after reporting Healthy"
+          [ "$(probe)" = "Healthy" ] || fail "server stopped answering /health during soak"
+          echo "Startup soak test passed."
+          docker rm -f jf-smoke >/dev/null
+
       - name: Log in to GitHub Container Registry
         if: (github.event_name != 'schedule' || steps.check.outputs.needs_build == 'true') && github.event_name != 'pull_request'
         uses: docker/login-action@v4
@@ -148,14 +232,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push Docker image
+      # Push the exact image that just passed the tests (no second build, so
+      # what ships is byte-for-byte what was smoke-tested).
+      - name: Push tested image
         if: (github.event_name != 'schedule' || steps.check.outputs.needs_build == 'true') && github.event_name != 'pull_request'
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -e
+          for tag in $TAGS; do
+            docker tag jellyfin-alpine:ci-smoketest "$tag"
+            docker push "$tag"
+          done

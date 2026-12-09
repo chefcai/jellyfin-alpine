@@ -84,3 +84,22 @@ The image is built automatically on every push to `main` via GitHub Actions and 
 - Runs as a dedicated `jellyfin` user (uid `13001`, gid `13000`)
 - Jellyfin version is whatever Alpine 3.24 community provides at build time (the CI version probe uses the same `alpine:3.24` image as the Dockerfile)
 - Port `8096` is exposed by default
+
+## Building and updating (no local builds)
+
+Images are built only on GitHub Actions and published to GHCR. A deployment host should never build this image; it only pulls it:
+
+```
+docker compose pull jellyfin
+docker compose up -d --no-deps jellyfin
+docker image prune -f        # drop the superseded image layers
+```
+
+Name the service explicitly (`jellyfin`); a bare `docker compose up -d` recreates every service in the project.
+
+How the pipeline keeps itself healthy:
+
+- **Daily check, weekly forced rebuild.** A scheduled run skips the build when the current Jellyfin version is already published, except on Mondays, when it rebuilds anyway so Alpine security fixes land.
+- **Fresh packages, no layer cache.** The Dockerfile runs `apk upgrade` and the build uses `no-cache`/`pull`, so a rebuild can never reuse a stale package layer.
+- **Tested before it is pushed.** The built image must report its Jellyfin and ffmpeg versions, start the server, report `Healthy` (body read, not just HTTP 200), and stay up through a 45-second soak. The exact tested image is what gets pushed.
+- **Keepalive.** Each scheduled run re-enables the workflow, which stops GitHub from disabling it after 60 days of repository inactivity.
